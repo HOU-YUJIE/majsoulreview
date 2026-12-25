@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
@@ -10,34 +9,74 @@ using MajsoulReview.Models;
 namespace MajsoulReview.Services;
 
 public sealed record WindowCapture(BitmapSource Image, IntPtr WindowHandle, string WindowTitle);
+public sealed record CaptureTarget(IntPtr Handle, uint ProcessId, string Title);
 
 public static class ScreenCaptureService
 {
     private const int DwmExtendedFrameBounds = 9;
+    private const int VirtualScreenX = 76, VirtualScreenY = 77, VirtualScreenWidth = 78, VirtualScreenHeight = 79;
     private const int SourceCopy = 0x00CC0020;
     private const int CaptureBlt = 0x40000000;
 
     public static WindowCapture CaptureForegroundWindow()
     {
+        var target = GetForegroundTarget();
+        var image = TryCapture(target) ??
+            throw new InvalidOperationException("复盘窗口已变化或无法截图，请切回原窗口重试。");
+        return new WindowCapture(image, target.Handle, target.Title);
+    }
+
+    public static CaptureTarget GetForegroundTarget()
+    {
         var window = GetForegroundWindow();
-        if (window == IntPtr.Zero)
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out var processId) == 0)
         {
             throw new InvalidOperationException("无法取得当前前台窗口。");
         }
 
-        GetWindowThreadProcessId(window, out var processId);
         if (processId == Environment.ProcessId)
         {
             throw new InvalidOperationException("请先切换到雀魂复盘窗口，再按截图快捷键。");
         }
 
-        if (!TryGetWindowBounds(window, out var bounds) || bounds.Width < 40 || bounds.Height < 40)
+        var title = GetWindowTitle(window) ??
+            throw new InvalidOperationException("无法确认窗口标题，请切回复盘窗口重试。");
+        var target = new CaptureTarget(window, processId, title);
+        if (!IsCurrent(target) || !TryGetCaptureBounds(window, out _))
         {
-            throw new InvalidOperationException("当前窗口不可截图，请确认窗口未最小化。");
+            throw new InvalidOperationException("请将复盘窗口完整显示在屏幕内，再按截图快捷键。");
         }
 
-        var image = CaptureScreenRegion(bounds.Left, bounds.Top, bounds.Width, bounds.Height);
-        return new WindowCapture(image, window, GetWindowTitle(window));
+        return target;
+    }
+
+    public static bool IsCurrent(CaptureTarget target) =>
+        target.Handle != IntPtr.Zero && target.ProcessId != Environment.ProcessId &&
+        GetForegroundWindow() == target.Handle &&
+        GetWindowThreadProcessId(target.Handle, out var pid) != 0 && pid == target.ProcessId &&
+        IsWindowVisible(target.Handle) && !IsIconic(target.Handle) &&
+        string.Equals(GetWindowTitle(target.Handle), target.Title, StringComparison.Ordinal);
+
+    public static BitmapSource? TryCapture(CaptureTarget target)
+    {
+        if (!TryGetCaptureBounds(target.Handle, out var before) || !IsCurrent(target))
+        {
+            return null;
+        }
+
+        BitmapSource image;
+        try
+        {
+            image = CaptureScreenRegion(before.Left, before.Top, before.Width, before.Height);
+        }
+        catch (InvalidOperationException) when (!IsCurrent(target))
+        {
+            return null;
+        }
+
+        // BitBlt reads desktop pixels. Discard frames taken across a focus, title or layout change.
+        return IsCurrent(target) && TryGetWindowBounds(target.Handle, out var after) && before.Equals(after)
+            ? image : null;
     }
 
     public static BitmapSource Crop(BitmapSource source, NormalizedCrop crop)
@@ -58,20 +97,32 @@ public static class ScreenCaptureService
         return result;
     }
 
-    public static void SaveJpeg(BitmapSource image, string path, int maxEdge = 1600, int quality = 85)
+    private static JpegBitmapEncoder CreateJpegEncoder(BitmapSource image, int maxEdge, int quality)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxEdge, 320);
         ArgumentOutOfRangeException.ThrowIfLessThan(quality, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(quality, 100);
 
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var output = ResizeToLongestEdge(image, maxEdge);
         var converted = new FormatConvertedBitmap(output, PixelFormats.Bgr24, null, 0);
         converted.Freeze();
 
         var encoder = new JpegBitmapEncoder { QualityLevel = quality };
         encoder.Frames.Add(BitmapFrame.Create(converted));
+        return encoder;
+    }
 
+    public static byte[] EncodeJpeg(BitmapSource image)
+    {
+        using var stream = new MemoryStream();
+        CreateJpegEncoder(image, 1600, 85).Save(stream);
+        return stream.ToArray();
+    }
+
+    public static void SaveJpeg(BitmapSource image, string path, int maxEdge = 1600, int quality = 85)
+    {
+        var encoder = CreateJpegEncoder(image, maxEdge, quality);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temporaryPath = path + ".tmp";
         try
         {
@@ -94,6 +145,17 @@ public static class ScreenCaptureService
     public static BitmapSource LoadImage(string path)
     {
         using var stream = File.OpenRead(path);
+        return LoadImage(stream);
+    }
+
+    public static BitmapSource LoadImage(byte[] jpeg)
+    {
+        using var stream = new MemoryStream(jpeg, writable: false);
+        return LoadImage(stream);
+    }
+
+    private static BitmapSource LoadImage(Stream stream)
+    {
         var image = new BitmapImage();
         image.BeginInit();
         image.CacheOption = BitmapCacheOption.OnLoad;
@@ -106,15 +168,38 @@ public static class ScreenCaptureService
     private static BitmapSource CaptureScreenRegion(int x, int y, int width, int height)
     {
         var screenDc = GetDC(IntPtr.Zero);
-        var memoryDc = CreateCompatibleDC(screenDc);
-        var bitmap = CreateCompatibleBitmap(screenDc, width, height);
-        var previous = SelectObject(memoryDc, bitmap);
+        if (screenDc == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("无法访问当前屏幕，请解锁桌面后重试。");
+        }
 
+        var memoryDc = IntPtr.Zero;
+        var bitmap = IntPtr.Zero;
         try
         {
-            if (!BitBlt(memoryDc, 0, 0, width, height, screenDc, x, y, SourceCopy | CaptureBlt))
+            memoryDc = CreateCompatibleDC(screenDc);
+            bitmap = CreateCompatibleBitmap(screenDc, width, height);
+            if (memoryDc == IntPtr.Zero || bitmap == IntPtr.Zero)
             {
-                throw new InvalidOperationException("屏幕截图失败，请尝试退出全屏模式后重试。");
+                throw new InvalidOperationException("无法分配截图所需的资源，请缩小复盘窗口后重试。");
+            }
+
+            var previous = SelectObject(memoryDc, bitmap);
+            if (previous == IntPtr.Zero || previous == new IntPtr(-1))
+            {
+                throw new InvalidOperationException("无法初始化屏幕截图，请稍后重试。");
+            }
+
+            try
+            {
+                if (!BitBlt(memoryDc, 0, 0, width, height, screenDc, x, y, SourceCopy | CaptureBlt))
+                {
+                    throw new InvalidOperationException("屏幕截图失败，请尝试退出全屏模式后重试。");
+                }
+            }
+            finally
+            {
+                SelectObject(memoryDc, previous);
             }
 
             var source = Imaging.CreateBitmapSourceFromHBitmap(
@@ -127,9 +212,16 @@ public static class ScreenCaptureService
         }
         finally
         {
-            SelectObject(memoryDc, previous);
-            DeleteObject(bitmap);
-            DeleteDC(memoryDc);
+            if (memoryDc != IntPtr.Zero)
+            {
+                DeleteDC(memoryDc);
+            }
+
+            if (bitmap != IntPtr.Zero)
+            {
+                DeleteObject(bitmap);
+            }
+
             ReleaseDC(IntPtr.Zero, screenDc);
         }
     }
@@ -146,6 +238,20 @@ public static class ScreenCaptureService
         var resized = new TransformedBitmap(source, new ScaleTransform(scale, scale));
         resized.Freeze();
         return resized;
+    }
+
+    private static bool TryGetCaptureBounds(IntPtr window, out NativeRect rect)
+    {
+        if (!TryGetWindowBounds(window, out rect) || rect.Width < 40 || rect.Height < 40)
+        {
+            return false;
+        }
+
+        var left = GetSystemMetrics(VirtualScreenX);
+        var top = GetSystemMetrics(VirtualScreenY);
+        return rect.Left >= left && rect.Top >= top &&
+            rect.Right <= left + GetSystemMetrics(VirtualScreenWidth) &&
+            rect.Bottom <= top + GetSystemMetrics(VirtualScreenHeight);
     }
 
     private static bool TryGetWindowBounds(IntPtr window, out NativeRect rect)
@@ -169,16 +275,22 @@ public static class ScreenCaptureService
         return GetWindowRect(window, out rect);
     }
 
-    private static string GetWindowTitle(IntPtr window)
+    private static string? GetWindowTitle(IntPtr window)
     {
         var length = GetWindowTextLength(window);
-        if (length <= 0)
+        if (length == 0 && Marshal.GetLastPInvokeError() != 0)
         {
-            return "雀魂复盘";
+            return null;
         }
 
-        var buffer = new StringBuilder(length + 1);
-        GetWindowText(window, buffer, buffer.Capacity);
+        // Reserve an extra character to detect a title growing between the two calls.
+        var buffer = new StringBuilder(length + 2);
+        var read = GetWindowText(window, buffer, buffer.Capacity);
+        if (read > length || (read == 0 && (length > 0 || Marshal.GetLastPInvokeError() != 0)))
+        {
+            return null;
+        }
+
         return buffer.ToString();
     }
 
@@ -199,6 +311,15 @@ public static class ScreenCaptureService
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
 
@@ -209,10 +330,10 @@ public static class ScreenCaptureService
         out NativeRect value,
         int valueSize);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int GetWindowText(IntPtr window, StringBuilder text, int count);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int GetWindowTextLength(IntPtr window);
 
     [DllImport("user32.dll")]

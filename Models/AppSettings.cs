@@ -32,9 +32,14 @@ public sealed class AppSettings
 
     public void Normalize()
     {
-        Categories = Categories
-            .Select(category => category.Trim())
+        if (string.IsNullOrWhiteSpace(Hotkey)) Hotkey = "F8";
+        if (LastCrop is { } crop && (crop.X < 0 || crop.Y < 0 || crop.Width <= 0 || crop.Height <= 0 ||
+            crop.X + crop.Width > 1.000001 || crop.Y + crop.Height > 1.000001))
+            LastCrop = null;
+
+        Categories = (Categories ?? [])
             .Where(category => !string.IsNullOrWhiteSpace(category))
+            .Select(category => category.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 

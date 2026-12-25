@@ -18,6 +18,8 @@ public partial class CardEditorWindow : Window
         ReviewCard? existing = null)
     {
         InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         _question = question;
         _answer = answer;
         _categories = new ObservableCollection<string>(categories);
@@ -39,6 +41,7 @@ public partial class CardEditorWindow : Window
     public IReadOnlyList<string> Categories => _categories.ToList();
     public string Tags => TagsBox.Text.Trim();
     public string Note => NoteBox.Text.Trim();
+    public Action<CardEditorWindow>? SaveCard { get; init; }
 
     private void SelectCategory(string category)
     {
@@ -113,7 +116,15 @@ public partial class CardEditorWindow : Window
             _categories.Add(Category);
         }
 
-        DialogResult = true;
+        try
+        {
+            SaveCard?.Invoke(this);
+            DialogResult = true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "保存失败，请检查后重试", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e) => DialogResult = false;

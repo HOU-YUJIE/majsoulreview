@@ -1,5 +1,6 @@
 param(
-    [switch]$Publish
+    [switch]$Publish,
+    [switch]$Preview
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,14 +15,16 @@ if (-not (Test-Path $sdk)) {
 
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
 
-if ($Publish) {
+if ($Publish -or $Preview) {
+    $output = if ($Preview) { "publish\preview" } else { "publish" }
     & $sdk publish (Join-Path $PSScriptRoot "MajsoulReview.csproj") `
         -c Release `
         -r win-x64 `
         --self-contained true `
-        -o (Join-Path $PSScriptRoot "publish") `
+        -o (Join-Path $PSScriptRoot $output) `
         -p:PublishSingleFile=true `
         -p:IncludeNativeLibrariesForSelfExtract=true `
+        -p:EnableCompressionInSingleFile=true `
         -p:DebugType=None `
         -p:DebugSymbols=false
 } else {

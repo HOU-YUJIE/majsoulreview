@@ -20,11 +20,11 @@
             <Grid>
                 <StackPanel VerticalAlignment="Center">
                     <TextBlock Text="雀魂错题集" Foreground="White" FontSize="21" FontWeight="SemiBold" />
-                    <TextBlock Text="两次截图，一道错题" Foreground="#AEBAB6" Margin="0,3,0,0" />
+                    <TextBlock Text="赛后复盘  ·  本地保存" Foreground="#AEBAB6" Margin="0,3,0,0" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <Button Content="重新选择区域" Margin="0,0,10,0" Click="ResetCrop_Click" />
-                    <Button Content="开始新错题" Style="{StaticResource PrimaryButton}" Click="StartCapture_Click" />
+                    <Button Content="手动截图" Style="{StaticResource PrimaryButton}" Click="StartCapture_Click" />
                 </StackPanel>
             </Grid>
         </Border>
@@ -46,9 +46,24 @@
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <TextBox x:Name="SearchBox"
-                             ToolTip="搜索分类、标签或注释"
-                             TextChanged="SearchBox_TextChanged" />
+                    <Grid>
+                        <TextBox x:Name="SearchBox"
+                                 ToolTip="搜索分类、标签或注释"
+                                 TextChanged="SearchBox_TextChanged" />
+                        <TextBlock IsHitTestVisible="False" VerticalAlignment="Center" Margin="12,0"
+                                   Foreground="{StaticResource MutedBrush}" Text="搜索分类、标签或注释">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Text, ElementName=SearchBox}" Value="">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Grid>
 
                     <ListBox x:Name="CardsList"
                              Grid.Row="2"
@@ -143,13 +158,12 @@
             <Grid Grid.Column="2" Margin="22">
                 <Grid x:Name="EmptyState">
                     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420">
-                        <TextBlock Text="还没有选中错题" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        <TextBlock Margin="0,9,0,0"
-                                   Text="在雀魂复盘的错误一打界面按快捷键，再切换到正确一打并按第二次。"
+                        <TextBlock x:Name="EmptyTitle" Text="还没有错题" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                        <TextBlock x:Name="EmptyHint" Margin="0,9,0,0"
                                    TextWrapping="Wrap"
                                    TextAlignment="Center"
                                    Foreground="{StaticResource MutedBrush}" />
-                        <Button Content="开始捕获" Margin="0,18,0,0" HorizontalAlignment="Center" Style="{StaticResource PrimaryButton}" Click="StartCapture_Click" />
+                        <Button x:Name="EmptyAction" Content="手动截图" Margin="0,18,0,0" HorizontalAlignment="Center" Style="{StaticResource PrimaryButton}" Click="EmptyAction_Click" />
                     </StackPanel>
                 </Grid>
 
@@ -163,11 +177,15 @@
                     </Grid.RowDefinitions>
 
                     <Grid>
-                        <StackPanel>
-                            <TextBlock x:Name="CardTitle" FontSize="20" FontWeight="SemiBold" />
-                            <TextBlock x:Name="CardMeta" Margin="0,4,0,0" Foreground="{StaticResource MutedBrush}" />
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Margin="0,0,12,0">
+                            <TextBlock x:Name="CardTitle" FontSize="20" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="CardMeta" Margin="0,4,0,0" TextTrimming="CharacterEllipsis" Foreground="{StaticResource MutedBrush}" />
                         </StackPanel>
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button Content="编辑" Margin="0,0,8,0" Click="EditCard_Click" />
                             <Button Content="删除" Foreground="#A5362C" Click="DeleteCard_Click" />
                         </StackPanel>
@@ -176,10 +194,12 @@
                     <Border Grid.Row="2" Background="#101615" BorderBrush="#DCE2DF" BorderThickness="1">
                         <Grid>
                             <Image x:Name="CardImage" Stretch="Uniform" Margin="10" />
+                            <TextBlock x:Name="ImageError" Foreground="White" Margin="30,52" TextWrapping="Wrap"
+                                       TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" />
                             <Border x:Name="ImageBadge" Background="#D9A52B" HorizontalAlignment="Left" VerticalAlignment="Top" Padding="11,6">
                                 <TextBlock x:Name="ImageBadgeText" Text="错误一打" FontWeight="SemiBold" />
                             </Border>
-                            <Button Content="放大查看"
+                            <Button x:Name="ExpandButton" Content="放大查看"
                                     HorizontalAlignment="Right"
                                     VerticalAlignment="Top"
                                     Margin="10"
@@ -193,13 +213,12 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <StackPanel>
-                            <TextBlock x:Name="CardTags" Foreground="#147D64" FontWeight="SemiBold" />
+                            <TextBlock x:Name="CardTags" Foreground="#147D64" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                             <TextBlock x:Name="CardReviewStats" Margin="0,6,20,0" Foreground="{StaticResource MutedBrush}" />
-                            <TextBlock x:Name="CardNote"
-                                       Margin="0,6,20,0"
-                                       TextWrapping="Wrap"
-                                       MaxHeight="70"
-                                       Visibility="Collapsed" />
+                            <ScrollViewer x:Name="NoteScroll" Margin="0,6,20,0" MaxHeight="94"
+                                          VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                                <TextBlock x:Name="CardNote" TextWrapping="Wrap" />
+                            </ScrollViewer>
                         </StackPanel>
                         <StackPanel Grid.Column="1" VerticalAlignment="Bottom">
                             <StackPanel x:Name="ReviewActions"
@@ -232,7 +251,7 @@
 
         <Border Grid.Row="2" Background="#E9EDEA" BorderBrush="#D7DEDA" BorderThickness="0,1,0,0" Padding="18,0">
             <Grid>
-                <TextBlock x:Name="StatusText" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
+                <TextBlock x:Name="StatusText" Margin="0,0,180,0" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{StaticResource MutedBrush}" />
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                     <Button Content="导出备份" MinHeight="28" Padding="9,3" Margin="0,0,8,0" Click="Export_Click" />
                     <Button Content="数据目录" MinHeight="28" Padding="9,3" Click="OpenData_Click" />
@@ -242,6 +261,7 @@
 
         <Grid x:Name="ExpandedImageView"
               Grid.RowSpan="3"
+              KeyboardNavigation.TabNavigation="Cycle"
               Panel.ZIndex="100"
               Background="#101615"
               Visibility="Collapsed">
@@ -284,6 +304,8 @@
                    Grid.Row="1"
                    Margin="18,0,18,14"
                    Stretch="Uniform" />
+            <TextBlock Grid.Row="1" Foreground="White" Margin="30" TextWrapping="Wrap" TextAlignment="Center"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" Text="{Binding Text, ElementName=ImageError}" />
 
             <Border Grid.Row="2"
                     Background="#1D2528"
@@ -300,12 +322,10 @@
                     <StackPanel VerticalAlignment="Center">
                         <TextBlock x:Name="ExpandedCardReviewStats"
                                    Foreground="#AEBAB6" />
-                        <TextBlock x:Name="ExpandedCardNote"
-                                   Margin="0,6,0,0"
-                                   MaxHeight="62"
-                                   Foreground="White"
-                                   TextWrapping="Wrap"
-                                   Visibility="Collapsed" />
+                        <ScrollViewer x:Name="ExpandedNoteScroll" Margin="0,6,0,0" MaxHeight="94" VerticalScrollBarVisibility="Auto"
+                                      Visibility="{Binding Visibility, ElementName=NoteScroll}">
+                            <TextBlock Text="{Binding Text, ElementName=CardNote}" Foreground="White" TextWrapping="Wrap" />
+                        </ScrollViewer>
                     </StackPanel>
 
                     <StackPanel Grid.Column="2" VerticalAlignment="Center">

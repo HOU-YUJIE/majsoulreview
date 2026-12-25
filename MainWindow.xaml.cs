@@ -1,7 +1,5 @@
-using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -20,12 +18,17 @@ public partial class MainWindow : Window
     private readonly CardRepository _cards = new();
     private readonly SettingsRepository _settingsRepository = new();
     private readonly HotkeyService _hotkey = new();
-    private readonly ObservableCollection<ReviewCard> _visibleCards = [];
 
     private AppSettings _settings;
     private BitmapSource? _pendingQuestion;
     private NormalizedCrop? _pendingCrop;
-    private string _pendingSourceTitle = string.Empty;
+    private CaptureTarget? _pendingTarget;
+    private bool _exporting;
+    private bool _reloading;
+    private bool _closed;
+    private bool _questionLoaded;
+    private bool _hotkeyReady;
+    private bool _appActive;
     private bool _captureBusy;
     private bool _showingAnswer;
     private bool _gradedThisView;
@@ -40,10 +43,11 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _settings = _settingsRepository.Load();
-        CardsList.ItemsSource = _visibleCards;
         LoadSettingsControls();
         ReloadCards();
-        _hotkey.Pressed += (_, _) => Dispatcher.InvokeAsync(HandleCaptureHotkey);
+        _hotkey.Pressed += (_, _) => HandleCaptureHotkey();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
     }
 
     private ReviewCard? SelectedCard => CardsList.SelectedItem as ReviewCard;
@@ -51,10 +55,42 @@ public partial class MainWindow : Window
     private void Window_SourceInitialized(object? sender, EventArgs e)
     {
         _hotkey.Initialize(new WindowInteropHelper(this).Handle);
+        Application.Current.Activated += App_Activated;
+        Application.Current.Deactivated += App_Deactivated;
         RegisterCurrentHotkey(showError: true);
     }
 
-    private void Window_Closing(object? sender, CancelEventArgs e) => _hotkey.Dispose();
+    private void App_Activated(object? sender, EventArgs e)
+    {
+        // Let single-key shortcuts work as normal input in the search box and editor.
+        _appActive = true;
+        _hotkey.Unregister();
+    }
+
+    private void App_Deactivated(object? sender, EventArgs e)
+    {
+        _appActive = false;
+        if (_closed) return;
+        if (!RegisterCurrentHotkey(showError: false))
+        {
+            var hint = $"{_settings.HotkeyDisplay} 已被占用，请回到主窗口更换快捷键。";
+            ShowToast("快捷键不可用", hint);
+        }
+    }
+
+    private void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        if (_exporting)
+        {
+            e.Cancel = true;
+            return;
+        }
+        _closed = true;
+        Application.Current.Activated -= App_Activated;
+        Application.Current.Deactivated -= App_Deactivated;
+        _hotkey.Dispose();
+        StatusToast.DismissAll();
+    }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
@@ -161,7 +197,14 @@ public partial class MainWindow : Window
             return false;
         }
 
-        _settingsRepository.Save(_settings);
+        if (!TrySaveSettings())
+        {
+            _settings = previous;
+            LoadSettingsControls();
+            RegisterCurrentHotkey(showError: false);
+            _hotkeySuspendedForRecording = false;
+            return false;
+        }
         _hotkeySuspendedForRecording = false;
         HotkeyInput.Text = _settings.HotkeyDisplay;
         UpdateStatus(showSuccess ? "快捷键设置已保存" : $"快捷键已更新为 {_settings.HotkeyDisplay}");
@@ -170,7 +213,8 @@ public partial class MainWindow : Window
 
     private bool RegisterCurrentHotkey(bool showError)
     {
-        var registered = _hotkey.Register(_settings);
+        var registered = _hotkeyReady = _hotkey.Register(_settings);
+        if (_appActive) _hotkey.Unregister();
         if (!registered && showError)
         {
             MessageBox.Show(
@@ -184,56 +228,80 @@ public partial class MainWindow : Window
         return registered;
     }
 
+    private bool CanStart()
+    {
+        if (_captureBusy || _exporting) return false;
+        if (!_hotkeyReady && !RegisterCurrentHotkey(showError: true)) return false;
+        if (_pendingQuestion != null && MessageBox.Show(this, "丢弃已暂存的第一张截图并重新开始？",
+                "题面尚未保存", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                MessageBoxResult.No) != MessageBoxResult.Yes) return false;
+        ResetCaptureSession();
+        StatusToast.DismissAll();
+        return true;
+    }
+
+    private void EmptyAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(SearchBox.Text)) SearchBox.Clear();
+        else StartCapture_Click(sender, e);
+    }
+
     private void StartCapture_Click(object sender, RoutedEventArgs e)
     {
-        ResetCaptureSession();
+        if (!CanStart()) return;
         WindowState = WindowState.Minimized;
         ShowToast("准备捕获错误一打", $"切换到雀魂错误一打界面，按 {_settings.HotkeyDisplay}");
     }
 
     private void ResetCrop_Click(object sender, RoutedEventArgs e)
     {
+        if (!CanStart()) return;
+        var previous = _settings.LastCrop;
         _settings.LastCrop = null;
-        _settingsRepository.Save(_settings);
-        ResetCaptureSession();
+        if (!TrySaveSettings())
+        {
+            _settings.LastCrop = previous;
+            return;
+        }
         UpdateStatus("截图区域已清除，下次第一张截图时会重新框选");
     }
 
     private async void HandleCaptureHotkey()
     {
-        if (_captureBusy)
-        {
+        if (_captureBusy || _exporting || _closed ||
+            Application.Current.Windows.OfType<Window>().Any(w => w.IsActive && w is not StatusToast))
             return;
-        }
 
         _captureBusy = true;
         try
         {
+            // Bind before yielding to the dispatcher or waiting for the toast to disappear.
+            var target = ScreenCaptureService.GetForegroundTarget();
             StatusToast.DismissAll();
-            await Task.Delay(100);
 
-            var capture = ScreenCaptureService.CaptureForegroundWindow();
-            if (_pendingQuestion is null)
-            {
-                CaptureQuestion(capture);
-            }
-            else
-            {
-                CaptureAnswer(capture);
-            }
+            if (_pendingTarget != null && _pendingTarget != target)
+                throw new InvalidOperationException("请回到第一张图的复盘窗口，或点击「手动截图」重新开始。");
+
+            await Task.Delay(100);
+            if (_closed) return;
+            var image = await Task.Run(() => ScreenCaptureService.TryCapture(target));
+            if (_closed) return;
+            if (image == null || !ScreenCaptureService.IsCurrent(target))
+                throw new InvalidOperationException("窗口已切换或移出屏幕，请让原复盘窗口完整可见后重试。");
+
+            if (_pendingQuestion is null) CaptureQuestion(image, target);
+            else CaptureAnswer(image);
         }
-        catch (Exception exception)
+        catch (Exception ex)
         {
-            ShowToast("截图未完成", exception.Message, seconds: 4);
-            UpdateStatus(exception.Message);
+            if (_closed) return;
+            ShowToast("截图未完成", ex.Message, seconds: 4);
+            UpdateStatus(ex.Message);
         }
-        finally
-        {
-            _captureBusy = false;
-        }
+        finally { _captureBusy = false; }
     }
 
-    private void CaptureQuestion(WindowCapture capture)
+    private void CaptureQuestion(BitmapSource image, CaptureTarget target)
     {
         var crop = _settings.LastCrop;
         if (crop is null)
@@ -241,101 +309,91 @@ public partial class MainWindow : Window
             WindowState = WindowState.Normal;
             Show();
             Activate();
-            var cropWindow = new CropWindow(capture.Image) { Owner = this };
+            var cropWindow = new CropWindow(image) { Owner = this };
             if (cropWindow.ShowDialog() != true || cropWindow.SelectedCrop is null)
             {
                 UpdateStatus("已取消截图");
                 return;
             }
-
             crop = cropWindow.SelectedCrop;
             _settings.LastCrop = crop;
-            _settingsRepository.Save(_settings);
+            TrySaveSettings();
         }
-
         _pendingCrop = crop;
-        _pendingQuestion = ScreenCaptureService.Crop(capture.Image, crop);
-        _pendingSourceTitle = capture.WindowTitle;
+        _pendingQuestion = ScreenCaptureService.Crop(image, crop);
+        _pendingTarget = target;
         WindowState = WindowState.Minimized;
-        ShowToast("错误一打已保存", $"切换到正确一打，再按 {_settings.HotkeyDisplay}");
-        UpdateStatus("等待第二张截图：正确一打");
+        ShowToast("错误一打已暂存", $"切换到正确一打，再按 {_settings.HotkeyDisplay}");
+        UpdateStatus("等待第二张截图 · 正确一打");
     }
 
-    private void CaptureAnswer(WindowCapture capture)
+    private void CaptureAnswer(BitmapSource image)
     {
-        if (_pendingQuestion is null || _pendingCrop is null)
-        {
-            ResetCaptureSession();
-            return;
-        }
-
-        var answer = ScreenCaptureService.Crop(capture.Image, _pendingCrop);
+        if (_pendingQuestion is null || _pendingCrop is null) return;
+        var answer = ScreenCaptureService.Crop(image, _pendingCrop);
         WindowState = WindowState.Normal;
         Show();
         Activate();
-
-        var editor = new CardEditorWindow(_pendingQuestion, answer, _settings.Categories) { Owner = this };
-        if (editor.ShowDialog() == true)
+        var card = new ReviewCard { SourceWindowTitle = "手动截图" };
+        var editor = new CardEditorWindow(_pendingQuestion, answer, _settings.Categories)
         {
-            SaveNewCard(editor);
-        }
-
+            Owner = this,
+            SaveCard = view =>
+            {
+                card.Category = view.Category;
+                card.Tags = view.Tags;
+                card.Note = view.Note;
+                _cards.AddBatch([(card, ScreenCaptureService.EncodeJpeg(view.Question),
+                    ScreenCaptureService.EncodeJpeg(view.Answer))]);
+            }
+        };
+        var saved = editor.ShowDialog() == true;
         ResetCaptureSession();
+        if (!saved) return;
+        SaveCategories(editor.Categories);
+        ShowSaved(card.Id, "错题已保存");
     }
 
-    private void SaveNewCard(CardEditorWindow editor)
+    private void ShowSaved(Guid id, string message)
     {
-        SaveCategories(editor.Categories);
-        var card = new ReviewCard
-        {
-            Category = editor.Category,
-            Tags = editor.Tags,
-            Note = editor.Note,
-            SourceWindowTitle = _pendingSourceTitle
-        };
-
-        var directory = Path.Combine(AppPaths.Images, card.Id.ToString("N"));
-        card.QuestionImagePath = Path.Combine(directory, "question.jpg");
-        card.AnswerImagePath = Path.Combine(directory, "answer.jpg");
-        ScreenCaptureService.SaveJpeg(editor.Question, card.QuestionImagePath);
-        ScreenCaptureService.SaveJpeg(editor.Answer, card.AnswerImagePath);
-        _cards.Add(card);
-        ReloadCards(card.Id);
-        UpdateStatus("错题已保存");
+        if (SearchBox.Text.Length > 0) SearchBox.Clear();
+        ReloadCards(id);
+        CardsList.ScrollIntoView(SelectedCard);
+        UpdateStatus(message);
     }
 
     private void ReloadCards(Guid? selectId = null)
     {
-        var query = SearchBox?.Text?.Trim() ?? string.Empty;
-        var filtered = _cards.GetAll().Where(card =>
-            string.IsNullOrWhiteSpace(query) ||
+        var query = SearchBox.Text.Trim();
+        var filtered = _cards.GetAll().Where(card => query.Length == 0 ||
             card.Category.Contains(query, StringComparison.OrdinalIgnoreCase) ||
             card.Tags.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            card.Note.Contains(query, StringComparison.OrdinalIgnoreCase));
-
-        var previousId = selectId ?? SelectedCard?.Id;
-        _visibleCards.Clear();
-        foreach (var card in filtered)
+            card.Note.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+        var id = selectId ?? SelectedCard?.Id;
+        var index = CardsList.SelectedIndex;
+        _reloading = true;
+        try
         {
-            _visibleCards.Add(card);
+            CardsList.ItemsSource = filtered;
+            CardsList.SelectedItem = filtered.FirstOrDefault(card => card.Id == id) ??
+                (filtered.Count == 0 ? null : filtered[Math.Clamp(index, 0, filtered.Count - 1)]);
         }
-
-        CardsList.SelectedItem = previousId is Guid id
-            ? _visibleCards.FirstOrDefault(card => card.Id == id)
-            : _visibleCards.FirstOrDefault();
-
-        if (CardsList.SelectedItem is null)
-        {
-            ShowEmptyState();
-        }
+        finally { _reloading = false; }
+        StartReview();
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e) => ReloadCards();
 
     private void CardsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (!_reloading) StartReview();
+    }
+
+    private void StartReview()
+    {
         _showingAnswer = false;
         _gradedThisView = false;
+        _questionLoaded = false;
         RefreshSelectedCard();
     }
 
@@ -351,35 +409,54 @@ public partial class MainWindow : Window
         EmptyState.Visibility = Visibility.Collapsed;
         CardView.Visibility = Visibility.Visible;
         CardTitle.Text = card.DisplayTitle;
-        CardMeta.Text = $"{card.DisplayMeta}  来源：{card.SourceWindowTitle}";
+        CardMeta.Text = string.IsNullOrWhiteSpace(card.SourceWindowTitle)
+            ? card.DisplayMeta : $"{card.DisplayMeta}  ·  {card.SourceWindowTitle}";
         CardTags.Text = string.IsNullOrWhiteSpace(card.Tags) ? card.Category : $"{card.Category}  ·  {card.Tags}";
         CardReviewStats.Text = card.DisplayStats;
-        CardNote.Text = string.IsNullOrWhiteSpace(card.Note) ? "未添加注释" : card.Note;
         RefreshCardImage(card);
     }
 
     private void RefreshCardImage(ReviewCard card)
     {
+        CardImage.Source = ExpandedCardImage.Source = null;
+        ImageError.Text = string.Empty;
         var path = _showingAnswer ? card.AnswerImagePath : card.QuestionImagePath;
-        CardImage.Source = File.Exists(path) ? ScreenCaptureService.LoadImage(path) : null;
-        ImageBadgeText.Text = _showingAnswer ? "正确一打" : "错误一打";
+        var label = _showingAnswer ? "正确一打" : "错误一打";
+        try
+        {
+            CardImage.Source = ScreenCaptureService.LoadImage(path);
+        }
+        catch (Exception)
+        {
+            ImageError.Text = $"{label}的图片缺失、无法访问或已损坏。请从备份恢复，或跳到下一题。";
+        }
+        if (!_showingAnswer) _questionLoaded = CardImage.Source != null;
+        ExpandButton.IsEnabled = CardImage.Source != null;
+        ImageBadgeText.Text = label;
         ImageBadge.Background = new SolidColorBrush(
             (Color)ColorConverter.ConvertFromString(_showingAnswer ? "#147D64" : "#D9A52B"));
         ImageBadgeText.Foreground = _showingAnswer ? Brushes.White : new SolidColorBrush((Color)ColorConverter.ConvertFromString("#1D2528"));
         RevealButton.Content = _showingAnswer ? "返回错误一打" : "显示正确一打";
-        CardNote.Visibility = _showingAnswer ? Visibility.Visible : Visibility.Collapsed;
-        ReviewActions.Visibility = _showingAnswer ? Visibility.Visible : Visibility.Collapsed;
-        CorrectButton.IsEnabled = !_gradedThisView;
-        WrongButton.IsEnabled = !_gradedThisView;
-
-        if (ExpandedImageView.Visibility == Visibility.Visible)
-        {
-            RefreshExpandedCard(card);
-        }
+        CardNote.Text = !_showingAnswer ? string.Empty : string.IsNullOrWhiteSpace(card.Note) ? "未添加注释" : card.Note;
+        NoteScroll.Visibility = ReviewActions.Visibility = _showingAnswer ? Visibility.Visible : Visibility.Collapsed;
+        NoteScroll.ScrollToTop();
+        ExpandedNoteScroll.ScrollToTop();
+        CorrectButton.IsEnabled = WrongButton.IsEnabled = CanGrade;
+        if (ExpandedImageView.Visibility == Visibility.Visible) RefreshExpandedCard(card);
     }
+
+    private bool CanGrade => _showingAnswer && !_gradedThisView && _questionLoaded && CardImage.Source != null;
 
     private void ShowEmptyState()
     {
+        CloseExpandedImage();
+        CardImage.Source = null;
+        CardNote.Text = ImageError.Text = string.Empty;
+        var searching = !string.IsNullOrWhiteSpace(SearchBox.Text);
+        EmptyTitle.Text = searching ? "没有匹配的错题" : "还没有错题";
+        EmptyHint.Text = searching ? "可搜索分类、标签和注释，或清空搜索查看所有题目。" :
+            "在 MAKA 复盘中打开错误一打，按一次截图快捷键。切到同一巡的正确一打，再按一次即可编辑错题。";
+        EmptyAction.Content = searching ? "清空搜索" : "手动截图";
         EmptyState.Visibility = Visibility.Visible;
         CardView.Visibility = Visibility.Collapsed;
     }
@@ -415,12 +492,9 @@ public partial class MainWindow : Window
         ExpandedImageBadge.Background = ImageBadge.Background;
         ExpandedImageBadgeText.Foreground = ImageBadgeText.Foreground;
         ExpandedCardReviewStats.Text = card.DisplayStats;
-        ExpandedCardNote.Text = string.IsNullOrWhiteSpace(card.Note) ? "未添加注释" : card.Note;
-        ExpandedCardNote.Visibility = _showingAnswer ? Visibility.Visible : Visibility.Collapsed;
-        ExpandedReviewActions.Visibility = _showingAnswer ? Visibility.Visible : Visibility.Collapsed;
+        ExpandedReviewActions.Visibility = ReviewActions.Visibility;
         ExpandedRevealButton.Content = RevealButton.Content;
-        ExpandedCorrectButton.IsEnabled = !_gradedThisView;
-        ExpandedWrongButton.IsEnabled = !_gradedThisView;
+        ExpandedCorrectButton.IsEnabled = ExpandedWrongButton.IsEnabled = CanGrade;
     }
 
     private void CloseExpandedImage_Click(object sender, RoutedEventArgs e) => CloseExpandedImage();
@@ -437,26 +511,26 @@ public partial class MainWindow : Window
 
     private void RecordReview(bool correct)
     {
-        if (SelectedCard is not { } card || !_showingAnswer || _gradedThisView)
+        if (SelectedCard is not { } card || !CanGrade) return;
+        try
         {
+            _cards.RecordReview(card, correct);
+        }
+        catch (Exception ex)
+        {
+            ReportFailure("评分未保存", ex);
             return;
         }
-
-        if (correct)
-        {
-            card.CorrectCount++;
-        }
+        _gradedThisView = true;
+        var result = correct ? "已记录做对" : "已记录做错";
+        if (MoveToNextCard()) UpdateStatus($"{result}，已切换到下一题");
         else
         {
-            card.WrongCount++;
+            CardReviewStats.Text = ExpandedCardReviewStats.Text = card.DisplayStats;
+            CorrectButton.IsEnabled = WrongButton.IsEnabled = false;
+            ExpandedCorrectButton.IsEnabled = ExpandedWrongButton.IsEnabled = false;
+            UpdateStatus($"{result}，已是最后一题");
         }
-
-        _cards.Update(card);
-        ReloadCards(card.Id);
-        _gradedThisView = true;
-        RefreshSelectedCard();
-        var result = correct ? "已记录：这次做对了" : "已记录：这次做错了";
-        UpdateStatus(MoveToNextCard() ? $"{result}，已切换到下一题" : $"{result}，已是最后一题");
     }
 
     private void PreviousCard_Click(object sender, RoutedEventArgs e)
@@ -487,42 +561,25 @@ public partial class MainWindow : Window
 
     private void EditCard_Click(object sender, RoutedEventArgs e)
     {
-        var card = SelectedCard;
-        if (card is null || !File.Exists(card.QuestionImagePath) || !File.Exists(card.AnswerImagePath))
+        if (SelectedCard is not { } card || _captureBusy) return;
+        _captureBusy = true;
+        try
         {
-            return;
+            var question = ScreenCaptureService.LoadImage(card.QuestionImagePath);
+            var editor = new CardEditorWindow(question, ScreenCaptureService.LoadImage(card.AnswerImagePath),
+                _settings.Categories, card)
+            {
+                Owner = this,
+                SaveCard = view => _cards.Edit(card, view.Category, view.Tags, view.Note,
+                    !ReferenceEquals(view.Question, question))
+            };
+            if (editor.ShowDialog() != true) return;
+            SaveCategories(editor.Categories);
+            ReloadCards(card.Id);
+            UpdateStatus("错题修改已保存");
         }
-
-        var editor = new CardEditorWindow(
-            ScreenCaptureService.LoadImage(card.QuestionImagePath),
-            ScreenCaptureService.LoadImage(card.AnswerImagePath),
-            _settings.Categories,
-            card)
-        {
-            Owner = this
-        };
-
-        if (editor.ShowDialog() != true)
-        {
-            return;
-        }
-
-        card.Category = editor.Category;
-        card.Tags = editor.Tags;
-        card.Note = editor.Note;
-        var previousQuestionPath = card.QuestionImagePath;
-        var previousAnswerPath = card.AnswerImagePath;
-        var directory = Path.Combine(AppPaths.Images, card.Id.ToString("N"));
-        card.QuestionImagePath = Path.Combine(directory, "question.jpg");
-        card.AnswerImagePath = Path.Combine(directory, "answer.jpg");
-        ScreenCaptureService.SaveJpeg(editor.Question, card.QuestionImagePath);
-        ScreenCaptureService.SaveJpeg(editor.Answer, card.AnswerImagePath);
-        SaveCategories(editor.Categories);
-        _cards.Update(card);
-        DeleteReplacedImage(previousQuestionPath, card.QuestionImagePath);
-        DeleteReplacedImage(previousAnswerPath, card.AnswerImagePath);
-        ReloadCards(card.Id);
-        UpdateStatus("错题修改已保存");
+        catch (Exception ex) { ReportFailure("无法编辑，请检查题面和答案图片", ex); }
+        finally { _captureBusy = false; }
     }
 
     private void DeleteCard_Click(object sender, RoutedEventArgs e)
@@ -542,9 +599,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        _cards.Delete(card);
-        ReloadCards();
-        UpdateStatus("错题已删除");
+        try
+        {
+            var removed = _cards.Delete(card);
+            ReloadCards();
+            UpdateStatus(removed ? "错题已删除" : "错题已移除，部分图片未能删除，请检查数据目录");
+        }
+        catch (Exception ex) { ReportFailure("无法删除错题", ex); }
     }
 
     private void OpenData_Click(object sender, RoutedEventArgs e)
@@ -553,54 +614,60 @@ public partial class MainWindow : Window
         Process.Start(new ProcessStartInfo("explorer.exe", AppPaths.Root) { UseShellExecute = true });
     }
 
-    private void Export_Click(object sender, RoutedEventArgs e)
+    private async void Export_Click(object sender, RoutedEventArgs e)
     {
-        AppPaths.EnsureCreated();
-        var dialog = new SaveFileDialog
+        if (_exporting || _captureBusy) return;
+        _exporting = true;
+        try
         {
-            Title = "导出错题集备份",
-            Filter = "ZIP 备份 (*.zip)|*.zip",
-            FileName = $"雀魂错题集-{DateTime.Now:yyyyMMdd-HHmm}.zip"
-        };
-        if (dialog.ShowDialog(this) != true)
-        {
-            return;
+            var dialog = new SaveFileDialog
+            {
+                Title = "导出错题集备份",
+                Filter = "ZIP 备份 (*.zip)|*.zip",
+                FileName = $"雀魂错题集-{DateTime.Now:yyyyMMdd-HHmm}.zip"
+            };
+            if (dialog.ShowDialog(this) != true) return;
+            var path = dialog.FileName;
+            IsEnabled = false;
+            UpdateStatus("正在导出备份，请稍候…");
+            await Task.Run(() => _cards.ExportBackup(path));
+            UpdateStatus("备份已导出");
         }
-
-        var exportPath = Path.GetFullPath(dialog.FileName);
-        var dataRoot = Path.GetFullPath(AppPaths.Root) + Path.DirectorySeparatorChar;
-        if (exportPath.StartsWith(dataRoot, StringComparison.OrdinalIgnoreCase))
+        catch (Exception ex)
         {
-            MessageBox.Show(
-                "备份文件不能保存在错题集数据目录内部，请选择其他位置。",
-                "无法导出",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-            return;
+            IsEnabled = true;
+            UpdateStatus("备份导出失败");
+            ReportFailure("无法导出备份", ex);
         }
-
-        if (File.Exists(exportPath))
+        finally
         {
-            File.Delete(exportPath);
+            IsEnabled = true;
+            _exporting = false;
         }
-
-        ZipFile.CreateFromDirectory(AppPaths.Root, exportPath, CompressionLevel.Optimal, includeBaseDirectory: false);
-        UpdateStatus("备份已导出");
     }
 
     private void ResetCaptureSession()
     {
         _pendingQuestion = null;
         _pendingCrop = null;
-        _pendingSourceTitle = string.Empty;
+        _pendingTarget = null;
         UpdateStatus();
     }
 
-    private static void DeleteReplacedImage(string previousPath, string currentPath)
+    private void ReportFailure(string title, Exception ex) =>
+        MessageBox.Show(this, ex.Message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+
+    private bool TrySaveSettings()
     {
-        if (!string.Equals(previousPath, currentPath, StringComparison.OrdinalIgnoreCase) && File.Exists(previousPath))
+        try
         {
-            File.Delete(previousPath);
+            _settingsRepository.Save(_settings);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ReportFailure("设置未能保存", ex);
+            return false;
         }
     }
 
@@ -608,7 +675,7 @@ public partial class MainWindow : Window
     {
         _settings.Categories = [.. categories];
         _settings.Normalize();
-        _settingsRepository.Save(_settings);
+        TrySaveSettings();
     }
 
     private void UpdateStatus(string? message = null)

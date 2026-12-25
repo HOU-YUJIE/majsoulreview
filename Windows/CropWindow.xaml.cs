@@ -9,14 +9,17 @@ namespace MajsoulReview.Windows;
 public partial class CropWindow : Window
 {
     private readonly BitmapSource _source;
-    private Point _dragStart;
-    private bool _dragging;
-    private Rect _selection;
+    private const int MinimumPixels = 40;
+    private Point? _dragStart;
+    private NormalizedCrop? _selection;
+    private NormalizedCrop? _previousSelection;
 
     public CropWindow(BitmapSource source)
     {
-        InitializeComponent();
         _source = source;
+        InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         PreviewImage.Source = source;
     }
 
@@ -26,90 +29,133 @@ public partial class CropWindow : Window
     {
         var point = e.GetPosition(ImageHost);
         var imageRect = GetRenderedImageRect();
-        if (!imageRect.Contains(point))
+        if (_dragStart is not null || !imageRect.Contains(point) || !ImageHost.CaptureMouse())
         {
             return;
         }
 
-        _dragStart = ClampToRect(point, imageRect);
-        _dragging = true;
-        ImageHost.CaptureMouse();
-        UpdateSelection(_dragStart);
+        _previousSelection = _selection;
+        _dragStart = Normalize(point, imageRect);
+        UpdateSelection(point, imageRect);
     }
 
     private void ImageHost_MouseMove(object sender, MouseEventArgs e)
     {
-        if (!_dragging)
+        if (_dragStart is null)
         {
             return;
         }
 
-        UpdateSelection(ClampToRect(e.GetPosition(ImageHost), GetRenderedImageRect()));
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            CancelDrag();
+            return;
+        }
+
+        UpdateSelection(e.GetPosition(ImageHost), GetRenderedImageRect());
     }
 
     private void ImageHost_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (!_dragging)
+        if (_dragStart is null)
         {
             return;
         }
 
-        _dragging = false;
-        ImageHost.ReleaseMouseCapture();
-        UpdateSelection(ClampToRect(e.GetPosition(ImageHost), GetRenderedImageRect()));
+        UpdateSelection(e.GetPosition(ImageHost), GetRenderedImageRect(), complete: true);
     }
 
-    private void UpdateSelection(Point current)
+    private void ImageHost_LostMouseCapture(object sender, MouseEventArgs e) => CancelDrag();
+    private void Window_Deactivated(object? sender, EventArgs e) => CancelDrag();
+    private void ImageHost_SizeChanged(object sender, SizeChangedEventArgs e) => RenderSelection();
+
+    private void CancelDrag()
     {
-        _selection = new Rect(_dragStart, current);
-        Canvas.SetLeft(SelectionRectangle, _selection.Left);
-        Canvas.SetTop(SelectionRectangle, _selection.Top);
-        SelectionRectangle.Width = _selection.Width;
-        SelectionRectangle.Height = _selection.Height;
+        if (_dragStart is null)
+        {
+            return;
+        }
+
+        _dragStart = null;
+        _selection = _previousSelection;
+        if (ImageHost.IsMouseCaptured)
+        {
+            ImageHost.ReleaseMouseCapture();
+        }
+
+        RenderSelection();
+    }
+
+    private void UpdateSelection(Point current, Rect imageRect, bool complete = false)
+    {
+        if (_dragStart is not Point start || imageRect.IsEmpty)
+        {
+            CancelDrag();
+            return;
+        }
+
+        var area = new Rect(start, Normalize(current, imageRect));
+        _selection = new NormalizedCrop(area.X, area.Y, area.Width, area.Height);
+        if (complete)
+        {
+            _dragStart = null;
+            ImageHost.ReleaseMouseCapture();
+        }
+
+        RenderSelection();
+    }
+
+    private void RenderSelection()
+    {
+        var image = GetRenderedImageRect();
+        if (_selection is null || image.IsEmpty)
+        {
+            SelectionRectangle.Visibility = Visibility.Collapsed;
+            ConfirmButton.IsEnabled = false;
+            SelectionText.Text = "尚未选择区域";
+            return;
+        }
+
+        Canvas.SetLeft(SelectionRectangle, image.Left + _selection.X * image.Width);
+        Canvas.SetTop(SelectionRectangle, image.Top + _selection.Y * image.Height);
+        SelectionRectangle.Width = _selection.Width * image.Width;
+        SelectionRectangle.Height = _selection.Height * image.Height;
         SelectionRectangle.Visibility = Visibility.Visible;
 
-        var valid = _selection.Width >= 40 && _selection.Height >= 40;
-        ConfirmButton.IsEnabled = valid;
+        var width = Math.Round(_selection.Width * _source.PixelWidth);
+        var height = Math.Round(_selection.Height * _source.PixelHeight);
+        var valid = width >= MinimumPixels && height >= MinimumPixels;
+        ConfirmButton.IsEnabled = valid && _dragStart is null;
         SelectionText.Text = valid
-            ? $"选择区域：{Math.Round(_selection.Width)} x {Math.Round(_selection.Height)}"
-            : "区域过小，请重新框选";
+            ? $"选区 {width} × {height} 像素"
+            : $"请至少框选 {MinimumPixels} × {MinimumPixels} 像素";
     }
 
     private Rect GetRenderedImageRect()
     {
-        var hostWidth = ImageHost.ActualWidth;
-        var hostHeight = ImageHost.ActualHeight;
-        var imageAspect = (double)_source.PixelWidth / _source.PixelHeight;
-        var hostAspect = hostWidth / hostHeight;
-
-        double width;
-        double height;
-        if (hostAspect > imageAspect)
+        var scale = Math.Min(ImageHost.ActualWidth / _source.Width, ImageHost.ActualHeight / _source.Height);
+        if (scale <= 0)
         {
-            height = hostHeight;
-            width = height * imageAspect;
-        }
-        else
-        {
-            width = hostWidth;
-            height = width / imageAspect;
+            return Rect.Empty;
         }
 
-        return new Rect((hostWidth - width) / 2, (hostHeight - height) / 2, width, height);
+        var width = _source.Width * scale;
+        var height = _source.Height * scale;
+        return new Rect((ImageHost.ActualWidth - width) / 2, (ImageHost.ActualHeight - height) / 2, width, height);
     }
 
-    private static Point ClampToRect(Point point, Rect rect) => new(
-        Math.Clamp(point.X, rect.Left, rect.Right),
-        Math.Clamp(point.Y, rect.Top, rect.Bottom));
+    private static Point Normalize(Point point, Rect image) => new(
+        Math.Clamp((point.X - image.Left) / image.Width, 0, 1),
+        Math.Clamp((point.Y - image.Top) / image.Height, 0, 1));
 
     private void Confirm_Click(object sender, RoutedEventArgs e)
     {
-        var imageRect = GetRenderedImageRect();
-        SelectedCrop = new NormalizedCrop(
-            (_selection.Left - imageRect.Left) / imageRect.Width,
-            (_selection.Top - imageRect.Top) / imageRect.Height,
-            _selection.Width / imageRect.Width,
-            _selection.Height / imageRect.Height);
+        if (!ConfirmButton.IsEnabled || _selection is null)
+        {
+            return;
+        }
+
+        SelectedCrop = _selection;
         DialogResult = true;
     }
 
